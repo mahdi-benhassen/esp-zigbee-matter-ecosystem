@@ -9,7 +9,7 @@ menu "Universal End Node Configuration"
 
     config SENSOR_STUB
         bool "Stub/Simulation (no hardware)"
-        default y if (!SENSOR_SHT30 && !SENSOR_SHT4X && !SENSOR_AHT20 && !SENSOR_DHT22 && !SENSOR_INTERNAL && !SENSOR_BME280 && !SENSOR_BH1750 && !SENSOR_VEML7700 && !SENSOR_SCD41 && !SENSOR_DS18B20 && !SENSOR_ZE03_NH3 && !SENSOR_SOIL_MOISTURE && !SENSOR_JSN_SR04T && !SENSOR_HX711)
+        default y if (!NODE_OUTPUT && !NODE_CAPTURE && !NODE_GNSS && !SENSOR_SHT30 && !SENSOR_SHT4X && !SENSOR_AHT20 && !SENSOR_DHT22 && !SENSOR_INTERNAL && !SENSOR_BME280 && !SENSOR_BH1750 && !SENSOR_VEML7700 && !SENSOR_SCD41 && !SENSOR_DS18B20 && !SENSOR_ZE03_NH3 && !SENSOR_SOIL_MOISTURE && !SENSOR_JSN_SR04T && !SENSOR_HX711)
         default n
         help
             Generate simulated sensor data. No hardware required.
@@ -123,20 +123,20 @@ menu "Universal End Node Configuration"
     config SENSOR_I2C_SDA_PIN
         int "I2C SDA GPIO Pin"
         depends on SENSOR_SHT30 || SENSOR_SHT4X || SENSOR_AHT20 || SENSOR_BME280 || SENSOR_BH1750 || SENSOR_VEML7700 || SENSOR_SCD41
-        default 8
+        default 6
         range 0 27
         help
             GPIO pin for I2C SDA (data) line.
-            Common: GPIO8, GPIO4, GPIO0
+            Default GPIO6
 
     config SENSOR_I2C_SCL_PIN
         int "I2C SCL GPIO Pin"
         depends on SENSOR_SHT30 || SENSOR_SHT4X || SENSOR_AHT20 || SENSOR_BME280 || SENSOR_BH1750 || SENSOR_VEML7700 || SENSOR_SCD41
-        default 9
+        default 7
         range 0 27
         help
             GPIO pin for I2C SCL (clock) line.
-            Common: GPIO9, GPIO5, GPIO1
+            Default GPIO7
 
     config SENSOR_I2C_FREQ_HZ
         int "I2C Clock Frequency"
@@ -210,7 +210,7 @@ menu "Universal End Node Configuration"
     config SENSOR_JSN_TRIG_PIN
         int "JSN Trig GPIO Pin"
         depends on SENSOR_JSN_SR04T
-        default 4
+        default 0
         range 0 27
         help
             GPIO pin connected to JSN-SR04T Trigger pin.
@@ -286,27 +286,64 @@ menu "Universal End Node Configuration"
             Duration of deep sleep between wake cycles.
             Device wakes, reads sensors, reports, sleeps.
 
-    comment "===== Battery Monitoring ====="
+    config NODE_POWER_PIN
+        int "Active-high switched sensor rail (-1 if always powered)"
+        range -1 27
+        default -1
 
-    config BATTERY_VOLTAGE_MIN
-        int "Battery Minimum Voltage (mV)"
-        default 2000
-        range 1500 3000
-        help
-        Low battery warning threshold.
+    config NODE_OUTPUT
+        bool "On/off GPIO output"
+        depends on POWER_ALWAYS_ON
 
-    config BATTERY_VOLTAGE_MAX
-        int "Battery Maximum Voltage (mV)"
-        default 3000
-        range 2000 4200
-        help
-        Fully charged battery voltage.
+    config NODE_OUTPUT_PIN
+        int "Active-high output GPIO"
+        depends on NODE_OUTPUT
+        range 0 27
+        default 5
 
-    config END_NODE_LOG_LEVEL
-        int "Log Verbosity"
+    config NODE_CAPTURE
+        bool "Rising edge counter"
+        depends on POWER_ALWAYS_ON
+
+    config NODE_CAPTURE_PIN
+        int "Pulse input GPIO"
+        depends on NODE_CAPTURE
+        range 0 27
         default 3
-        range 0 5
+
+    config NODE_GNSS
+        bool "NMEA RMC receiver on UART1"
+        depends on !SENSOR_ZE03_NH3
+
+    config NODE_GNSS_RX
+        int "GNSS RX GPIO"
+        depends on NODE_GNSS
+        range 0 27
+        default 3
+
+    config NODE_GNSS_TIMEOUT
+        int "GNSS fix budget (seconds)"
+        depends on NODE_GNSS
+        range 1 120
+        default 20
+
+    config HX711_TARE
+        int "Signed raw value at zero load"
+        depends on SENSOR_HX711
+        range -8388608 8388607
+        default 0
+
+    config HX711_GAIN
+        int "Signed counts per kg (0 disables uncalibrated measurements)"
+        depends on SENSOR_HX711
+        range -16777215 16777215
+        default 0
+
+    config ECOSYSTEM_INSTALL_CODES
+        bool "Require provisioned Zigbee installation codes"
+        default n
         help
-            0=NONE, 1=ERROR, 2=WARN, 3=INFO, 4=DEBUG, 5=VERBOSE
+            Enable on the coordinator and each joining node after provisioning
+            the matching provision namespace in NVS.
 
 endmenu

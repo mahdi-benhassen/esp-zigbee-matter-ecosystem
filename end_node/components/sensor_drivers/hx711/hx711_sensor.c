@@ -16,8 +16,6 @@
  *
  * Weight conversion:
  *   weight_kg = (raw - offset) / cal_factor
- *   Default offset  = 8388608 (mid-range of 24-bit ADC)
- *   Default cal_factor = 23000.0 (must be calibrated per load cell)
  *
  * Sleep/wakeup:
  *   - Holding PD_SCK HIGH for > 60 µs puts the HX711 into power-down mode.
@@ -56,8 +54,6 @@
  * These values are hardware-specific and should be determined during
  * production calibration with known reference weights.
  *============================================================================*/
-#define HX711_RAW_OFFSET     8388608    /* 2^23 – ADC mid-range zero point */
-#define HX711_CAL_FACTOR     23000.0f   /* Counts per kg (load-cell specific) */
 
 /*=============================================================================
  * TIMING
@@ -187,7 +183,10 @@ static esp_err_t hx711_read(sensor_data_t *data)
     }
 
     /* ---- Convert raw ADC counts → weight in kilograms ---- */
-    float weight_kg = (float)(raw - HX711_RAW_OFFSET) / HX711_CAL_FACTOR;
+    const float gain = CONFIG_HX711_GAIN;
+    if (gain == 0) return ESP_ERR_INVALID_STATE;
+    float weight_kg = (raw - CONFIG_HX711_TARE) / gain;
+    if (weight_kg < 0) return ESP_ERR_INVALID_RESPONSE;
 
     /* ---- Populate output struct ---- */
     memset(data, 0, sizeof(sensor_data_t));

@@ -1,409 +1,197 @@
-/**
- * @file zcl_cluster_config.c
- * @brief Dynamic ZCL Cluster Auto-Registration Implementation
- *
- * Creates ZCL clusters at runtime based on sensor_registry capabilities.
- * Zero hardcoded clusters - everything derived from sensor selection.
- *
- * @author IoT Ecosystem Build
- * @version 1.1.0-universal
- */
-
 #include "zcl_cluster_config.h"
-#include "esp_log.h"
+#include "sensor_registry.h"
 #include "esp_zigbee.h"
-#include "ha/esp_zigbee_ha_standard.h"
-#include "zcl/esp_zigbee_zcl_common.h"
-#include "zcl/esp_zigbee_zcl_basic.h"
-#include <string.h>
-#include <math.h>
+#include "esp_log.h"
+#include "freertos/queue.h"
+#include <stddef.h>
 
-#define TAG "ZCL_AUTO"
+#define TAG "node.zcl"
+#define SERVER EZB_ZCL_CLUSTER_SERVER
+static ezb_af_device_desc_t device;
+static QueueHandle_t confirms;
+static sensor_data_t samples[16];
 
-/*=============================================================================
- * MODULE STATE
- *============================================================================*/
+typedef struct {
+    uint32_t cap;
+    uint16_t cluster, attr;
+    size_t offset;
+} channel_t;
 
-static uint32_t s_active_caps = 0;
-static esp_zb_ep_list_t *s_ep_list = NULL;
-static esp_zb_cluster_list_t *s_cluster_list = NULL;
+#define CHANNEL(cap, cl, attr, field) {cap, cl, attr, offsetof(sensor_data_t, field)}
+static const channel_t channels[] = {
+    CHANNEL(CAP_TEMPERATURE, CL_TEMP, 0, temperature),
+    CHANNEL(CAP_SOIL_TEMP, CL_TEMP, 0, soil_temp),
+    CHANNEL(CAP_HUMIDITY, CL_HUMIDITY, 0, humidity),
+    CHANNEL(CAP_PRESSURE, CL_PRESSURE, 0, pressure),
+    CHANNEL(CAP_ILLUMINANCE, CL_LIGHT, 0, illuminance),
+    CHANNEL(CAP_CO2, CL_CO2, 0, co2),
+    CHANNEL(CAP_SOIL_MOISTURE, CL_PROJECT, ATTR_SOIL_PERCENT, soil_moisture),
+    CHANNEL(CAP_NH3, CL_PROJECT, ATTR_NH3_PPM, nh3),
+    CHANNEL(CAP_DISTANCE, CL_PROJECT, ATTR_DISTANCE_CM, distance),
+    CHANNEL(CAP_WEIGHT, CL_PROJECT, ATTR_WEIGHT_KG, weight),
+};
 
-/* ZCL value cache for reporting */
-static int16_t  s_zcl_temperature = 0x8000;
-static uint16_t s_zcl_humidity = 0xFFFF;
-static int16_t  s_zcl_pressure = 0x8000;
-static uint16_t s_zcl_illuminance = 0xFFFF;
-static uint8_t  s_zcl_occupancy = 0;
-static uint8_t  s_zcl_onoff = 0;
-static uint8_t  s_zcl_level = 0;
-
-/*============================================================================
- * CLUSTER CREATION HELPERS
- *============================================================================*/
-
-/**
- * @brief Add Basic cluster (mandatory for all devices)
- */
-static void add_basic_cluster(void)
+static void add(ezb_af_ep_desc_t ep, ezb_zcl_cluster_desc_t cluster)
 {
-    esp_zb_attribute_list_t *basic = esp_zb_zcl_attr_list_create(ESP_ZB_ZCL_CLUSTER_ID_BASIC);
+    ESP_ERROR_CHECK(cluster ? ezb_af_endpoint_add_cluster_desc(ep, cluster) : ESP_ERR_NO_MEM);
+}
 
-    uint8_t zcl_version = ESP_ZB_ZCL_BASIC_ZCL_VERSION_DEFAULT_VALUE;
-    esp_zb_basic_cluster_add_attr(basic, ESP_ZB_ZCL_ATTR_BASIC_ZCL_VERSION_ID, &zcl_version);
-
-    uint8_t app_version = 0x01;
-    esp_zb_basic_cluster_add_attr(basic, ESP_ZB_ZCL_ATTR_BASIC_APPLICATION_VERSION_ID, &app_version);
-
-    uint8_t stack_version = 0x02;
-    esp_zb_basic_cluster_add_attr(basic, ESP_ZB_ZCL_ATTR_BASIC_STACK_VERSION_ID, &stack_version);
-
-    uint8_t hw_version = 0x01;
-    esp_zb_basic_cluster_add_attr(basic, ESP_ZB_ZCL_ATTR_BASIC_HW_VERSION_ID, &hw_version);
-
-    char mfg[] = "ESP-IoT-Ecosystem";
-    esp_zb_basic_cluster_add_attr(basic, ESP_ZB_ZCL_ATTR_BASIC_MANUFACTURER_NAME_ID, mfg);
-
-    /* Device model derived from capability */
-    char model[32] = {0};
-    snprintf(model, sizeof(model), "%s", zcl_clusters_get_device_name());
-    esp_zb_basic_cluster_add_attr(basic, ESP_ZB_ZCL_ATTR_BASIC_MODEL_IDENTIFIER_ID, model);
-
-    char date[] = "20240520";
-    esp_zb_basic_cluster_add_attr(basic, ESP_ZB_ZCL_ATTR_BASIC_DATE_CODE_ID, date);
-
-#ifdef CONFIG_POWER_SLEEPY
-    uint8_t power_source = ESP_ZB_ZCL_BASIC_POWER_SOURCE_BATTERY;
+static ezb_af_ep_desc_t endpoint(uint8_t id, uint16_t type)
+{
+    ezb_af_ep_config_t cfg = {.ep_id=id, .app_profile_id=EZB_AF_HA_PROFILE_ID, .app_device_id=type};
+    ezb_af_ep_desc_t ep = ezb_af_create_endpoint_desc(&cfg);
+    ESP_ERROR_CHECK(ep ? ESP_OK : ESP_ERR_NO_MEM);
+    ezb_zcl_basic_cluster_server_config_t basic = {
+        .zcl_version = EZB_ZCL_BASIC_ZCL_VERSION_DEFAULT_VALUE,
+#if CONFIG_POWER_SLEEPY
+        .power_source = EZB_ZCL_BASIC_POWER_SOURCE_BATTERY,
 #else
-    uint8_t power_source = ESP_ZB_ZCL_BASIC_POWER_SOURCE_MAINS_SINGLE_PHASE;
+        .power_source = EZB_ZCL_BASIC_POWER_SOURCE_SINGLE_PHASE_MAINS,
 #endif
-    esp_zb_basic_cluster_add_attr(basic, ESP_ZB_ZCL_ATTR_BASIC_POWER_SOURCE_ID, &power_source);
-
-    esp_zb_cluster_list_add_basic_cluster(s_cluster_list, basic, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
-    ESP_LOGI(TAG, "  + Basic cluster");
-}
-
-/**
- * @brief Add Identify cluster (mandatory for HA profile)
- */
-static void add_identify_cluster(void)
-{
-    esp_zb_attribute_list_t *identify = esp_zb_zcl_attr_list_create(ESP_ZB_ZCL_CLUSTER_ID_IDENTIFY);
-    uint16_t identify_time = 0;
-    esp_zb_identify_cluster_add_attr(identify, ESP_ZB_ZCL_ATTR_IDENTIFY_IDENTIFY_TIME_ID, &identify_time);
-    esp_zb_cluster_list_add_identify_cluster(s_cluster_list, identify, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
-    ESP_LOGI(TAG, "  + Identify cluster");
-}
-
-/**
- * @brief Add Power Configuration cluster (for battery monitoring)
- */
-static void add_power_config_cluster(void)
-{
-#ifdef CONFIG_POWER_SLEEPY
-    esp_zb_attribute_list_t *power = esp_zb_zcl_attr_list_create(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG);
-
-    uint8_t battery_voltage = 30; /* 3.0V = 30 half-volts */
-    uint8_t battery_size = ESP_ZB_ZCL_POWER_CONFIG_BATTERY_SIZE_AA;
-    uint8_t battery_qty = 2;
-
-    esp_zb_power_config_cluster_add_attr(power,
-        ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, &battery_voltage);
-    esp_zb_power_config_cluster_add_attr(power,
-        ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_SIZE_ID, &battery_size);
-    esp_zb_power_config_cluster_add_attr(power,
-        ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_QUANTITY_ID, &battery_qty);
-
-    esp_zb_cluster_list_add_power_config_cluster(s_cluster_list, power, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
-    ESP_LOGI(TAG, "  + Power Config cluster (battery)");
-#endif
-}
-
-/**
- * @brief Add Temperature Measurement cluster
- */
-static void add_temperature_cluster(void)
-{
-    esp_zb_attribute_list_t *temp = esp_zb_zcl_attr_list_create(ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT);
-
-    int16_t measured = 0x8000;     /* Unknown initially */
-    int16_t min_value = -4000;     /* -40.00 C */
-    int16_t max_value = 8500;      /* +85.00 C */
-    int16_t tolerance = 50;        /* 0.50 C */
-
-    esp_zb_temperature_meas_cluster_add_attr(temp,
-        ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID, &measured);
-    esp_zb_temperature_meas_cluster_add_attr(temp,
-        ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_MIN_VALUE_ID, &min_value);
-    esp_zb_temperature_meas_cluster_add_attr(temp,
-        ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_MAX_VALUE_ID, &max_value);
-    esp_zb_temperature_meas_cluster_add_attr(temp,
-        ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_TOLERANCE_ID, &tolerance);
-
-    esp_zb_cluster_list_add_temperature_meas_cluster(s_cluster_list, temp, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
-    ESP_LOGI(TAG, "  + Temperature Measurement cluster");
-}
-
-/**
- * @brief Add Relative Humidity Measurement cluster
- */
-static void add_humidity_cluster(void)
-{
-    esp_zb_attribute_list_t *hum = esp_zb_zcl_attr_list_create(ESP_ZB_ZCL_CLUSTER_ID_REL_HUMIDITY_MEASUREMENT);
-
-    uint16_t measured = 0xFFFF;    /* Unknown initially */
-    uint16_t min_value = 0;        /* 0% */
-    uint16_t max_value = 10000;    /* 100.00% */
-    uint16_t tolerance = 300;      /* 3.00% */
-
-    esp_zb_humidity_meas_cluster_add_attr(hum,
-        ESP_ZB_ZCL_ATTR_REL_HUMIDITY_MEASUREMENT_VALUE_ID, &measured);
-    esp_zb_humidity_meas_cluster_add_attr(hum,
-        ESP_ZB_ZCL_ATTR_REL_HUMIDITY_MEASUREMENT_MIN_VALUE_ID, &min_value);
-    esp_zb_humidity_meas_cluster_add_attr(hum,
-        ESP_ZB_ZCL_ATTR_REL_HUMIDITY_MEASUREMENT_MAX_VALUE_ID, &max_value);
-    esp_zb_humidity_meas_cluster_add_attr(hum,
-        ESP_ZB_ZCL_ATTR_REL_HUMIDITY_TOLERANCE_ID, &tolerance);
-
-    esp_zb_cluster_list_add_humidity_meas_cluster(s_cluster_list, hum, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
-    ESP_LOGI(TAG, "  + Relative Humidity cluster");
-}
-
-/**
- * @brief Add Pressure Measurement cluster
- */
-static void add_pressure_cluster(void)
-{
-    esp_zb_attribute_list_t *press = esp_zb_zcl_attr_list_create(ESP_ZB_ZCL_CLUSTER_ID_PRESSURE_MEASUREMENT);
-
-    int16_t measured = 0x8000;
-    int16_t min_value = 3000;      /* 300 hPa */
-    int16_t max_value = 11000;     /* 1100 hPa */
-    int16_t tolerance = 10;        /* 1 hPa */
-
-    esp_zb_pressure_meas_cluster_add_attr(press,
-        ESP_ZB_ZCL_ATTR_PRESSURE_MEASUREMENT_VALUE_ID, &measured);
-    esp_zb_pressure_meas_cluster_add_attr(press,
-        ESP_ZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MIN_VALUE_ID, &min_value);
-    esp_zb_pressure_meas_cluster_add_attr(press,
-        ESP_ZB_ZCL_ATTR_PRESSURE_MEASUREMENT_MAX_VALUE_ID, &max_value);
-    esp_zb_pressure_meas_cluster_add_attr(press,
-        ESP_ZB_ZCL_ATTR_PRESSURE_MEASUREMENT_TOLERANCE_ID, &tolerance);
-
-    esp_zb_cluster_list_add_pressure_meas_cluster(s_cluster_list, press, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
-    ESP_LOGI(TAG, "  + Pressure Measurement cluster");
-}
-
-/**
- * @brief Add Illuminance Measurement cluster
- */
-static void add_illuminance_cluster(void)
-{
-    esp_zb_attribute_list_t *ill = esp_zb_zcl_attr_list_create(ESP_ZB_ZCL_CLUSTER_ID_ILLUMINANCE_MEASUREMENT);
-
-    uint16_t measured = 0xFFFF;    /* Unknown */
-    uint16_t min_value = 1;        /* 1 = 0.0001 lux in ZCL */
-    uint32_t max_value = 0xFFFE;
-
-    esp_zb_illuminance_meas_cluster_add_attr(ill,
-        ESP_ZB_ZCL_ATTR_ILLUMINANCE_MEASUREMENT_MEASURED_VALUE_ID, &measured);
-    esp_zb_illuminance_meas_cluster_add_attr(ill,
-        ESP_ZB_ZCL_ATTR_ILLUMINANCE_MEASUREMENT_MIN_MEASURED_VALUE_ID, &min_value);
-    esp_zb_illuminance_meas_cluster_add_attr(ill,
-        ESP_ZB_ZCL_ATTR_ILLUMINANCE_MEASUREMENT_MAX_MEASURED_VALUE_ID, &max_value);
-
-    esp_zb_cluster_list_add_illuminance_meas_cluster(s_cluster_list, ill, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
-    ESP_LOGI(TAG, "  + Illuminance Measurement cluster");
-}
-
-/**
- * @brief Add Occupancy Sensing cluster
- */
-static void add_occupancy_cluster(void)
-{
-    esp_zb_attribute_list_t *occ = esp_zb_zcl_attr_list_create(ESP_ZB_ZCL_CLUSTER_ID_OCCUPANCY_SENSING);
-
-    uint8_t occupancy = 0;         /* Unoccupied */
-    uint8_t sensor_type = ESP_ZB_ZCL_OCCUPANCY_SENSING_OCCUPANCY_SENSOR_TYPE_PIR;
-
-    esp_zb_occupancy_sensing_cluster_add_attr(occ,
-        ESP_ZB_ZCL_ATTR_OCCUPANCY_SENSING_OCCUPANCY_ID, &occupancy);
-    esp_zb_occupancy_sensing_cluster_add_attr(occ,
-        ESP_ZB_ZCL_ATTR_OCCUPANCY_SENSING_OCCUPANCY_SENSOR_TYPE_ID, &sensor_type);
-
-    esp_zb_cluster_list_add_occupancy_sensing_cluster(s_cluster_list, occ, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
-    ESP_LOGI(TAG, "  + Occupancy Sensing cluster");
-}
-
-/**
- * @brief Add On/Off cluster (for relay/switch nodes)
- */
-static void add_onoff_cluster(void)
-{
-    esp_zb_attribute_list_t *onoff = esp_zb_zcl_attr_list_create(ESP_ZB_ZCL_CLUSTER_ID_ON_OFF);
-
-    uint8_t on_off = 0;            /* Off */
-    esp_zb_on_off_cluster_add_attr(onoff, ESP_ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID, &on_off);
-
-    esp_zb_cluster_list_add_on_off_cluster(s_cluster_list, onoff, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
-    ESP_LOGI(TAG, "  + On/Off cluster");
-}
-
-/*=============================================================================
- * PUBLIC API
- *============================================================================*/
-
-esp_err_t zcl_clusters_init(void)
-{
-    s_active_caps = sensor_registry_get_capabilities();
-
-    ESP_LOGI(TAG, "========================================");
-    ESP_LOGI(TAG, "Dynamic ZCL Cluster Registration");
-    ESP_LOGI(TAG, "Capabilities: 0x%08X", s_active_caps);
-    ESP_LOGI(TAG, "========================================");
-
-    /* Create cluster list and endpoint list */
-    s_cluster_list = esp_zb_zcl_cluster_list_create();
-    s_ep_list = esp_zb_ep_list_create();
-
-    /* Always add mandatory clusters */
-    add_basic_cluster();
-    add_identify_cluster();
-    add_power_config_cluster();
-
-    /* Add sensor-specific clusters based on capabilities */
-    if (s_active_caps & CAP_TEMPERATURE)   add_temperature_cluster();
-    if (s_active_caps & CAP_HUMIDITY)      add_humidity_cluster();
-    if (s_active_caps & CAP_PRESSURE)      add_pressure_cluster();
-    if (s_active_caps & CAP_ILLUMINANCE)   add_illuminance_cluster();
-    if (s_active_caps & CAP_OCCUPANCY)     add_occupancy_cluster();
-    if (s_active_caps & CAP_ONOFF)         add_onoff_cluster();
-
-    /* Create endpoint config */
-    esp_zb_endpoint_config_t ep_config = {
-        .endpoint = ZCL_SENSOR_ENDPOINT,
-        .app_profile_id = ZCL_PROFILE_ID,
-        .app_device_id = zcl_clusters_get_device_id(),
-        .app_device_version = 0,
     };
-
-    esp_zb_ep_list_add_ep(s_ep_list, s_cluster_list, ep_config);
-
-    /* Register with Zigbee device */
-    esp_zb_device_register(s_ep_list);
-
-    ESP_LOGI(TAG, "========================================");
-    ESP_LOGI(TAG, "ZCL registration complete");
-    ESP_LOGI(TAG, "  Endpoint: %d", ZCL_SENSOR_ENDPOINT);
-    ESP_LOGI(TAG, "  Profile:  HA (0x%04X)", ZCL_PROFILE_ID);
-    ESP_LOGI(TAG, "  Device:   %s (0x%04X)",
-             zcl_clusters_get_device_name(), zcl_clusters_get_device_id());
-    ESP_LOGI(TAG, "========================================");
-
-    return ESP_OK;
+    add(ep, ezb_zcl_basic_create_cluster_desc(&basic, SERVER));
+    ezb_zcl_identify_cluster_server_config_t identify = {0};
+    add(ep, ezb_zcl_identify_create_cluster_desc(&identify, SERVER));
+    return ep;
 }
 
-esp_err_t zcl_clusters_update_from_sensors(const sensor_data_t *data)
+static void project_attrs(ezb_af_ep_desc_t ep, uint16_t first, uint16_t last)
 {
-    if (data == NULL) return ESP_ERR_INVALID_ARG;
-
-    /* Temperature */
-    if ((s_active_caps & CAP_TEMPERATURE) && data->temperature.valid) {
-        int16_t new_val = (int16_t)(data->temperature.value.f32 * 100.0f);
-        if (new_val != s_zcl_temperature) {
-            s_zcl_temperature = new_val;
-            esp_zb_zcl_set_attribute_val(ZCL_SENSOR_ENDPOINT,
-                ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT,
-                ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
-                ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID,
-                &s_zcl_temperature, false);
-        }
+    ezb_zcl_custom_cluster_config_t cfg = {.cluster_id=CL_PROJECT};
+    ezb_zcl_cluster_desc_t cluster = ezb_zcl_custom_create_cluster_desc(&cfg, SERVER);
+    ESP_ERROR_CHECK(cluster ? ESP_OK : ESP_ERR_NO_MEM);
+    for (uint16_t attr = first; attr <= last; ++attr) {
+        reading_t initial = {0};
+        ESP_ERROR_CHECK(ezb_zcl_custom_cluster_desc_add_attr(cluster, attr, wire_type(CL_PROJECT, attr),
+            EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &initial));
     }
-
-    /* Humidity */
-    if ((s_active_caps & CAP_HUMIDITY) && data->humidity.valid) {
-        uint16_t new_val = (uint16_t)(data->humidity.value.f32 * 100.0f);
-        if (new_val != s_zcl_humidity) {
-            s_zcl_humidity = new_val;
-            esp_zb_zcl_set_attribute_val(ZCL_SENSOR_ENDPOINT,
-                ESP_ZB_ZCL_CLUSTER_ID_REL_HUMIDITY_MEASUREMENT,
-                ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
-                ESP_ZB_ZCL_ATTR_REL_HUMIDITY_MEASUREMENT_VALUE_ID,
-                &s_zcl_humidity, false);
-        }
-    }
-
-    /* Pressure */
-    if ((s_active_caps & CAP_PRESSURE) && data->pressure.valid) {
-        int16_t new_val = (int16_t)(data->pressure.value.f32 * 10.0f);
-        if (new_val != s_zcl_pressure) {
-            s_zcl_pressure = new_val;
-            esp_zb_zcl_set_attribute_val(ZCL_SENSOR_ENDPOINT,
-                ESP_ZB_ZCL_CLUSTER_ID_PRESSURE_MEASUREMENT,
-                ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
-                ESP_ZB_ZCL_ATTR_PRESSURE_MEASUREMENT_VALUE_ID,
-                &s_zcl_pressure, false);
-        }
-    }
-
-    /* Illuminance */
-    if ((s_active_caps & CAP_ILLUMINANCE) && data->illuminance.valid) {
-        float lux = data->illuminance.value.f32;
-        if (lux <= 0) lux = 1.0f;
-        uint16_t new_val = (uint16_t)(10000.0f * log10f(lux) + 1.0f);
-        if (new_val != s_zcl_illuminance) {
-            s_zcl_illuminance = new_val;
-            esp_zb_zcl_set_attribute_val(ZCL_SENSOR_ENDPOINT,
-                ESP_ZB_ZCL_CLUSTER_ID_ILLUMINANCE_MEASUREMENT,
-                ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
-                ESP_ZB_ZCL_ATTR_ILLUMINANCE_MEASUREMENT_MEASURED_VALUE_ID,
-                &s_zcl_illuminance, false);
-        }
-    }
-
-    /* Occupancy */
-    if ((s_active_caps & CAP_OCCUPANCY) && data->occupancy.valid) {
-        uint8_t new_val = data->occupancy.value.b ? 1 : 0;
-        if (new_val != s_zcl_occupancy) {
-            s_zcl_occupancy = new_val;
-            esp_zb_zcl_set_attribute_val(ZCL_SENSOR_ENDPOINT,
-                ESP_ZB_ZCL_CLUSTER_ID_OCCUPANCY_SENSING,
-                ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
-                ESP_ZB_ZCL_ATTR_OCCUPANCY_SENSING_OCCUPANCY_ID,
-                &s_zcl_occupancy, false);
-        }
-    }
-
-    return ESP_OK;
+    add(ep, cluster);
 }
 
-uint16_t zcl_clusters_get_device_id(void)
+static void register_sensor(uint8_t index)
 {
-    /* Return device ID based on highest-priority capability */
-    if (s_active_caps & CAP_TEMPERATURE)   return ESP_ZB_HA_TEMPERATURE_SENSOR_DEVICE_ID;
-    if (s_active_caps & CAP_HUMIDITY)      return ESP_ZB_HA_TEMPERATURE_SENSOR_DEVICE_ID; /* No dedicated humidity device ID in SDK */
-    if (s_active_caps & CAP_PRESSURE)      return 0x0305; /* Pressure Sensor */
-    if (s_active_caps & CAP_ILLUMINANCE)   return ESP_ZB_HA_LIGHT_SENSOR_DEVICE_ID;
-    if (s_active_caps & CAP_OCCUPANCY)     return ESP_ZB_HA_IAS_ZONE_ID;
-    if (s_active_caps & CAP_ONOFF)         return ESP_ZB_HA_ON_OFF_SWITCH_DEVICE_ID;
-    return ESP_ZB_HA_CUSTOM_ATTR_DEVICE_ID;
+    const sensor_info_t *info;
+    ESP_ERROR_CHECK(sensor_registry_get_sensor(index, &info, NULL));
+    uint32_t caps = info->capabilities;
+    ezb_af_ep_desc_t ep = endpoint(sensor_registry_endpoint(index),
+        caps & (CAP_TEMPERATURE | CAP_SOIL_TEMP) ? 0x0302 : (caps & CAP_ILLUMINANCE ? 0x0106 : 0x000c));
+    if (caps & (CAP_TEMPERATURE | CAP_SOIL_TEMP)) {
+        ezb_zcl_temperature_measurement_cluster_server_config_t c = {INT16_MIN, -5500, 15000};
+        add(ep, ezb_zcl_temperature_measurement_create_cluster_desc(&c, SERVER));
+    }
+    if (caps & CAP_HUMIDITY) {
+        ezb_zcl_rel_humidity_measurement_cluster_server_config_t c = {UINT16_MAX, 0, 10000};
+        add(ep, ezb_zcl_rel_humidity_measurement_create_cluster_desc(&c, SERVER));
+    }
+    if (caps & CAP_PRESSURE) {
+        ezb_zcl_pressure_measurement_cluster_server_config_t c = {INT16_MIN, 0, 2000};
+        add(ep, ezb_zcl_pressure_measurement_create_cluster_desc(&c, SERVER));
+    }
+    if (caps & CAP_ILLUMINANCE) {
+        ezb_zcl_illuminance_measurement_cluster_server_config_t c = {UINT16_MAX, 1, 65534};
+        add(ep, ezb_zcl_illuminance_measurement_create_cluster_desc(&c, SERVER));
+    }
+    if (caps & CAP_CO2) {
+        ezb_zcl_carbon_dioxide_measurement_cluster_server_config_t c = {NAN, 0, 1};
+        add(ep, ezb_zcl_carbon_dioxide_measurement_create_cluster_desc(&c, SERVER));
+    }
+    for (size_t j=0; j<sizeof(channels)/sizeof(*channels); ++j) {
+        const channel_t *ch = &channels[j];
+        if (ch->cluster == CL_PROJECT && (caps & ch->cap)) project_attrs(ep, ch->attr, ch->attr);
+    }
+    ESP_ERROR_CHECK(ezb_af_device_add_endpoint_desc(device, ep));
 }
 
-const char *zcl_clusters_get_device_name(void)
+void zcl_register_endpoints(void)
 {
-    if (s_active_caps & CAP_TEMPERATURE)   return "MultiSensor-Temp";
-    if (s_active_caps & CAP_HUMIDITY)      return "HumiditySensor";
-    if (s_active_caps & CAP_PRESSURE)      return "PressureSensor";
-    if (s_active_caps & CAP_ILLUMINANCE)   return "LightSensor";
-    if (s_active_caps & CAP_OCCUPANCY)     return "OccupancySensor";
-    if (s_active_caps & CAP_ONOFF)         return "OnOffSwitch";
-    return "GenericSensor";
+    confirms = xQueueCreate(8, sizeof(uint32_t));
+    device = ezb_af_create_device_desc();
+    ESP_ERROR_CHECK(confirms && device ? ESP_OK : ESP_ERR_NO_MEM);
+    ezb_af_ep_desc_t ep = endpoint(EP_STATUS, 0x000c);
+    project_attrs(ep, ATTR_INTERVAL_SEC, ATTR_INTERVAL_SEC);
+    ESP_ERROR_CHECK(ezb_af_device_add_endpoint_desc(device, ep));
+    for (uint8_t i=0; i<sensor_registry_get_count(); ++i) register_sensor(i);
+#if CONFIG_NODE_OUTPUT
+    ep = endpoint(EP_OUTPUT, 0x0100);
+    ezb_zcl_on_off_cluster_server_config_t sw = {0};
+    add(ep, ezb_zcl_on_off_create_cluster_desc(&sw, SERVER));
+    ESP_ERROR_CHECK(ezb_af_device_add_endpoint_desc(device, ep));
+#endif
+#if CONFIG_NODE_CAPTURE
+    ep = endpoint(EP_COUNTER, 0x000c);
+    project_attrs(ep, ATTR_COUNT, ATTR_COUNT);
+    ESP_ERROR_CHECK(ezb_af_device_add_endpoint_desc(device, ep));
+#endif
+#if CONFIG_NODE_GNSS
+    ep = endpoint(EP_POSITION, 0x000c);
+    project_attrs(ep, ATTR_FIX, ATTR_LONGITUDE);
+    ESP_ERROR_CHECK(ezb_af_device_add_endpoint_desc(device, ep));
+#endif
+    ESP_ERROR_CHECK(ezb_af_device_desc_register(device));
 }
 
-void zcl_clusters_print_config(void)
+static void confirmed(ezb_af_user_cnf_t *result, void *ctx)
 {
-    ESP_LOGI(TAG, "ZCL Configuration:");
-    ESP_LOGI(TAG, "  Device: %s (0x%04X)", zcl_clusters_get_device_name(),
-             zcl_clusters_get_device_id());
-    ESP_LOGI(TAG, "  Active capabilities: 0x%08X", s_active_caps);
-    ESP_LOGI(TAG, "  Clusters registered: %d", ZCL_SENSOR_ENDPOINT);
+    uint32_t token = (uintptr_t)ctx | (result && !result->status ? 0 : 1);
+    xQueueSend(confirms, &token, 0);
+}
+
+// Only the sampling task sends reports. Ignore late confirmations from previous requests.
+bool zcl_report(uint8_t ep, uint16_t cluster, uint16_t attr, reading_t value)
+{
+    static uint32_t sequence;
+    if (!reading_valid(cluster, attr, value)) return false;
+    uint32_t token = (++sequence << 1);
+    ezb_zcl_report_attr_cmd_t cmd = {
+        .cmd_ctrl = {
+            .dst_addr = {.addr_mode=EZB_ADDR_MODE_SHORT, .u.short_addr=0},
+            .dst_ep=EP_COORDINATOR, .src_ep=ep, .cluster_id=cluster,
+            .fc.direction=EZB_ZCL_CMD_DIRECTION_TO_CLI,
+            .cnf_ctx={.cb=confirmed, .user_ctx=(void *)(uintptr_t)token},
+        },
+        .payload.attr_id=attr,
+    };
+    if (!esp_zigbee_lock_acquire(pdMS_TO_TICKS(1000))) return false;
+    int err = ezb_zcl_set_attr_value(ep, cluster, SERVER, attr, EZB_ZCL_STD_MANUF_CODE, (uint8_t *)&value, false);
+    if (!err) err = ezb_zcl_report_attr_cmd_req(&cmd);
+    esp_zigbee_lock_release();
+    uint32_t reply;
+    TickType_t start = xTaskGetTickCount(), timeout = pdMS_TO_TICKS(2500);
+    while (!err) {
+        TickType_t elapsed = xTaskGetTickCount() - start;
+        if (elapsed >= timeout || !xQueueReceive(confirms, &reply, timeout - elapsed)) break;
+        if ((reply & ~1U) != token) continue;
+        if (reply == token) return true;
+        break;
+    }
+    ESP_LOGW(TAG, "Unconfirmed EP%u cluster %04x attr %04x (submit=%d)", ep, cluster, attr, err);
+    return false;
+}
+
+void zcl_sample_all(void)
+{
+    for (uint8_t i=0; i<sensor_registry_get_count(); ++i) {
+        if (sensor_registry_read_one(i, &samples[i]) != ESP_OK) {
+            samples[i] = (sensor_data_t){0};
+            ESP_LOGW(TAG, "No sample on EP%u", sensor_registry_endpoint(i));
+        }
+    }
+}
+
+bool zcl_report_samples(void)
+{
+    bool ok = true;
+    for (uint8_t i=0; i<sensor_registry_get_count(); ++i) {
+        const sensor_info_t *info;
+        ESP_ERROR_CHECK(sensor_registry_get_sensor(i, &info, NULL));
+        for (size_t j=0; j<sizeof(channels)/sizeof(*channels); ++j) {
+            const channel_t *ch = &channels[j];
+            if (!(info->capabilities & ch->cap)) continue;
+            const sensor_value_t *v = (const void *)((const char *)&samples[i] + ch->offset);
+            reading_t value;
+            if (!v->valid || !encode_measurement(ch->cluster, ch->attr, v->value.f32, &value) ||
+                !zcl_report(sensor_registry_endpoint(i), ch->cluster, ch->attr, value)) ok = false;
+        }
+    }
+    return ok;
 }

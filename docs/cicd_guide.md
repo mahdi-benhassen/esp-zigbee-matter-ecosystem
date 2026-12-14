@@ -1,27 +1,28 @@
-# CI/CD Pipeline & Build Matrix Guide
+# Builds and tests
 
-The project utilizes GitHub Actions to automate code validation and firmware compilation on every change. The workflow configurations are located in [.github/workflows/build-and-release.yml](file:///c:/Users/MAHDI/Desktop/Agent_AI/esp-thread-br/esp-zigbee-matter-ecosystem/.github/workflows/build-and-release.yml).
+The [workflow](../.github/workflows/build-and-release.yml) runs on pull requests, main or master pushes and version tags. It uses ESP-IDF 5.5.4. Independent jobs cover the S3 bridge, H2 radio, simulation and six hardware profiles. Each profile builds from a clean sdkconfig. CI checks the selected options, rejects unintentional simulation and packages the binaries with their own flash arguments and dependency record. Version tags create releases only after all jobs pass. Local changes alone do not trigger the workflow.
 
----
+To package a local build, run `python tools/package_firmware.py gateway/main_soc/build/bridge build/firmware/gateway.zip` from the root. Use the actual build directory for each target. The packager checks flash file sizes and offsets and writes SHA-256 hashes. Keep the archive private if you embed local credentials.
 
-## Build Automation Pipeline
+## Portable tests
 
-### Environment
-The build job runs in a virtual Ubuntu environment using the official Espressif Docker container:
-- **Image**: `espressif/idf:v5.5.4`
-- **Compiler**: Xtensa Toolchain (GCC 14.2.0 for ESP-IDF v5.5)
+From the project root, with a host C compiler and CMake installed, run
 
-### Steps Executed
-1. **Repository Checkout**: Checks out the code and pulls git submodules recursively.
-2. **Build End Node**: Sets target `esp32h2`, runs `idf.py build`, and copies output binaries (`bootloader.bin`, `partition-table.bin`, `end_node.bin`) to an artifact folder.
-3. **Build Gateway**: Sets target `esp32s3`, runs `idf.py build`, and copies output binaries (`bootloader.bin`, `partition-table.bin`, `gateway.bin`) to the artifact folder.
-4. **Publish Pipeline Artifacts**: Uploads the compiled binaries as raw pipeline run attachments (`firmware-binaries`) for manual verification.
+```sh
+cmake -S tests -B build
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
 
----
+These tests exercise registry holes, address reuse, repeated joins, freshness after deep sleep, conversion bounds, GNSS hemispheres, no-fix status and checksum rejection. They do not emulate the Zigbee network or Matter controller.
 
-## Automatic Releases on Git Tags
+## Hardware acceptance
 
-When you push a Git tag starting with `v` (e.g. `v1.1.0`), a specialized release job is triggered:
-- **Asset Packaging**: Compresses the `end_node` and `gateway` firmware folders into separate ZIP files (`end_node_firmware.zip` and `gateway_firmware.zip`).
-- **Release Creation**: Automatically drafts and publishes a GitHub Release corresponding to the tagged version.
-- **Artifact Upload**: Attaches both the ZIP archives and individual binary files to the release assets for direct OTA (Over-The-Air) deployment or flashing.
+1. Start the gateway with no nodes and verify the admission window stays closed. Check the disconnected-radio error path, then restore the radio.
+2. Open the pairing window, join the simulation node and verify two reports across deep sleep with increasing reception times. Confirm the second report requires no further button press.
+3. Join the environment node and verify air and probe temperatures have separate endpoint IDs. Disconnect a probe and verify only its channel becomes stale. Confirm no simulated reading replaces the missing measurement.
+4. Join a powered output node. Verify local default-off behavior. Commission Matter, read the aggregator's PartsList and subscribe to sensor changes. Test both on and off using an indicator. Disconnect the output node and verify a command timeout rolls back its provisional state.
+5. Power-cycle the gateway and compare Matter endpoint IDs. Rejoining with a new Zigbee short address must update the existing device. Remove a middle member of a three-device table and check the final member still receives freshness updates.
+6. Verify the counter with a known pulse train. Replay valid and invalid NMEA data. Check the measured current of the whole wake and sleep cycle, including association failure. Record actual results for the chosen board and firmware versions.
+
+Use the [build instructions](../README.md) and the [board guide](hardware_configuration_guide.md) before flashing.

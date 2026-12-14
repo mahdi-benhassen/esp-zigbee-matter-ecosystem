@@ -10,7 +10,7 @@
  *   1. Create driver in sensor_drivers/<name>/
  *   2. Add Kconfig option
  *   3. Implement sensor_ops_t interface
- *   4. Register in SENSOR_REGISTER() macro
+ *   4. Assign a stable endpoint and register in sensor_registry_init()
  *
  * @author IoT Ecosystem Build
  * @version 1.1.0-universal
@@ -75,7 +75,7 @@ typedef struct {
 typedef struct {
     sensor_value_t temperature;     /**< Degrees Celsius (ZCL: hundredths) */
     sensor_value_t humidity;        /**< Percent 0-100 (ZCL: hundredths) */
-    sensor_value_t pressure;        /**< hPa (ZCL: 10ths of hPa) */
+    sensor_value_t pressure;        /**< hPa (ZCL: units of 10 Pa) */
     sensor_value_t illuminance;     /**< Lux (ZCL: 10000 * log10(lux) + 1) */
     sensor_value_t occupancy;       /**< true = occupied */
     sensor_value_t onoff;           /**< true = on */
@@ -165,17 +165,9 @@ esp_err_t sensor_registry_init(void);
  */
 esp_err_t sensor_registry_deinit(void);
 
-/**
- * @brief Read all enabled sensors
- * @param[out] data Filled with readings from all sensors
- * @return ESP_OK on success
- */
-esp_err_t sensor_registry_read_all(sensor_data_t *data);
+uint8_t sensor_registry_endpoint(uint8_t index);
+esp_err_t sensor_registry_read_one(uint8_t index, sensor_data_t *data);
 
-/**
- * @brief Put all sensors to sleep
- * @return ESP_OK on success
- */
 esp_err_t sensor_registry_sleep_all(void);
 
 /**
@@ -212,17 +204,6 @@ esp_err_t sensor_registry_get_sensor(uint8_t idx, const sensor_info_t **info,
 void sensor_registry_print(void);
 
 /**
- * @brief Convert sensor data to ZCL attribute values
- *
- * @param[in]  data  Sensor data
- * @param[in]  cap   Capability to convert (CAP_TEMPERATURE, etc.)
- * @param[out] zcl_value Pointer to store ZCL-formatted value
- * @return ESP_OK if valid conversion, ESP_ERR_INVALID_STATE if not available
- */
-esp_err_t sensor_data_to_zcl(const sensor_data_t *data, sensor_capability_t cap,
-                              void *zcl_value);
-
-/**
  * @brief Get the shared I2C master bus handle
  *
  * Automatically creates and configures the I2C master bus on the first call.
@@ -230,27 +211,6 @@ esp_err_t sensor_data_to_zcl(const sensor_data_t *data, sensor_capability_t cap,
  * @return Shared I2C master bus handle, or NULL if creation failed
  */
 i2c_master_bus_handle_t sensor_registry_get_i2c_bus(void);
-
-/*=============================================================================
- * SENSOR REGISTRATION MACRO
- *
- * Each sensor driver calls this to register itself. Uses linker section
- * trick to auto-collect all sensors at compile time.
- *============================================================================*/
-
-/**
- * @brief Register a sensor driver
- *
- * Usage in sensor driver .c file:
- *   SENSOR_REGISTER(my_sensor, my_sensor_ops);
- */
-#define SENSOR_REGISTER(name, ops_ptr) \
-    static const sensor_ops_t *sensor_##name##_ptr \
-        __attribute__((used, section(".sensor_registry"))) = (ops_ptr)
-
-/*=============================================================================
- * INDIVIDUAL SENSOR DRIVER EXTERNS (selected via Kconfig)
- *============================================================================*/
 
 /* Each sensor driver provides this symbol */
 #ifdef CONFIG_SENSOR_SHT30

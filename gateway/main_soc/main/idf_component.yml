@@ -1,14 +1,7 @@
-# Gateway Dependencies - Dual-SoC
-
 dependencies:
   espressif/esp-zigbee-lib:
-    version: "^2.0.0"
+    version: "2.0.1"
     require: public
-
   espressif/esp_matter:
-    version: "^1.0.0"
-    require: private
-
-  espressif/cjson:
-    version: "^1.7.17"
+    version: "1.4.2~2"
     require: private

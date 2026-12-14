@@ -7,8 +7,8 @@
  * protocol with HDLC-lite framing.
  *
  * Hardware connections (ESP32-H2 side):
- *   H2 GPIO9 (UART_TX)  -> S3 GPIO4 (UART1_RX)
- *   H2 GPIO8 (UART_RX)  <- S3 GPIO5 (UART1_TX)
+ *   H2 GPIO24 (UART_TX) -> S3 GPIO18 (UART1_RX)
+ *   H2 GPIO23 (UART_RX) <- S3 GPIO17 (UART1_TX)
  *   H2 3.3V             <- S3 3.3V
  *   H2 GND              <- S3 GND
  */
@@ -32,7 +32,7 @@ void app_main(void)
     ESP_LOGI(TAG, "========================================");
     ESP_LOGI(TAG, "  ESP32-H2 Radio Co-Processor (RCP)");
     ESP_LOGI(TAG, "  Protocol: Spinel over HDLC-lite");
-    ESP_LOGI(TAG, "  UART: 115200 8N1 (GPIO8/GPIO9)");
+    ESP_LOGI(TAG, "  UART: 115200 8N1 (GPIO23/GPIO24)");
     ESP_LOGI(TAG, "========================================");
 
     /* Initialize NVS — required by OpenThread */

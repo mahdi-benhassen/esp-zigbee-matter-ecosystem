@@ -5,7 +5,7 @@
 
 cmake_minimum_required(VERSION 3.16)
 
-set(PROJECT_VER "1.1.0-dualsoc")
+set(PROJECT_VER "2.0.0-dev")
 set(GATEWAY_HW_MODE "DUAL_SOC_ESP32S3_ESP32H2")
 
 # Default SDKCONFIG for ESP32-S3 host

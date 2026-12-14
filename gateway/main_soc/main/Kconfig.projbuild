@@ -2,20 +2,6 @@
 
 menu "Gateway Configuration (Dual-SoC)"
 
-    comment "===== Wi-Fi Configuration ====="
-
-    config WIFI_SSID
-        string "Wi-Fi SSID"
-        default "your-ssid"
-        help
-            Wi-Fi network name (SSID) for the gateway to connect to.
-
-    config WIFI_PASSWORD
-        string "Wi-Fi Password"
-        default "your-password"
-        help
-            Wi-Fi password (WPA2 or WPA3).
-
     comment "===== ESP32-H2 RCP (Radio Co-Processor) ====="
     comment "UART wiring: S3 TX -> H2 RX, S3 RX <- H2 TX"
 
@@ -70,19 +56,6 @@ menu "Gateway Configuration (Dual-SoC)"
             Zigbee radio channel (11-26).
             Channel 13 avoids common Wi-Fi interference.
 
-    config ZB_PANID
-        hex "Zigbee PAN ID"
-        default 0x1A62
-        range 0x0000 0xFFFF
-        help
-            Personal Area Network ID. Unique per network.
-
-    config ZB_EXTPANID
-        string "Zigbee Extended PAN ID"
-        default "ESP_ZB_GW01"
-        help
-            Extended PAN identifier (8 bytes ASCII).
-
     config ZB_MAX_CHILDREN
         int "Maximum Child Nodes"
         default 32
@@ -90,22 +63,16 @@ menu "Gateway Configuration (Dual-SoC)"
         help
             Maximum number of end devices that can join.
 
-    comment "===== Web Server (Stage 2) ====="
+    config PAIR_BUTTON_GPIO
+        int "Local button for 60-second Zigbee pairing window (-1 to disable)"
+        range -1 48
+        default 0
 
-    config GATEWAY_WEB_SERVER_PORT
-        int "HTTP Server Port"
-        default 80
-        range 1 65535
+    config ECOSYSTEM_INSTALL_CODES
+        bool "Require provisioned Zigbee installation codes"
+        default n
         help
-            TCP port for the management web server.
-
-    comment "===== Diagnostics ====="
-
-    config GATEWAY_LOG_LEVEL
-        int "Log Verbosity"
-        default 3
-        range 0 5
-        help
-            0=NONE, 1=ERROR, 2=WARN, 3=INFO, 4=DEBUG, 5=VERBOSE
+            Enable on the coordinator and each joining node after provisioning
+            the matching provision namespace in NVS.
 
 endmenu

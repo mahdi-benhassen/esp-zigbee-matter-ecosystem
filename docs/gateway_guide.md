@@ -1,54 +1,41 @@
-# Dual-SoC Gateway Architecture Guide
+# Gateway operation
 
-The gateway is built on a Dual-SoC hardware architecture, partitioning the application logic/Wi-Fi stack from the IEEE 802.15.4 low-power radio operations.
+## Startup and admission
 
-## Hardware Partitioning
+The S3 initializes NVS, the independent `zb_storage` partition, the Matter root and aggregator, and finally the Zigbee task. ESP-Matter initializes Wi-Fi and BLE. Configure network credentials through Matter commissioning. Use the ESP-Matter test setup parameters only in development.
 
-- **ESP32-S3 (Host Application Processor)**:
-  - Connects to Wi-Fi.
-  - Runs the main Zigbee host stack (ZBOSS host mode) and Matter application stack.
-  - Manages the network state machine, NVS configuration storage, and node registry.
-  - Connects to the RCP via UART.
-- **ESP32-H2 (Radio Co-Processor - RCP)**:
-  - Runs the physical and MAC layers of the 802.15.4 stack (`ot_rcp` or `zboss_rcp` firmware).
-  - Acts as a dumb radio transceiver, forwarding packets between the air and the S3 host via UART.
+The [coordinator](../gateway/main_soc/components/network_fsm/network_fsm.c) resets the H2 if configured. Only the Zigbee SDK owns the Spinel UART. It runs BDB initialization, forms a new network on the configured channel for a factory-new coordinator or restores the previous one. The application closes admission after startup. Holding the local pairing button for 1.5 seconds opens joining for 60 seconds. The default is active-low GPIO0. Release it before power-up. Failure to start within 90 seconds triggers a delayed restart without erasing NVS.
 
----
+An optional strict profile enables `CONFIG_ECOSYSTEM_INSTALL_CODES=y` on both products. Provision the following blobs in the main NVS partition under namespace `provision` before enabling this mode. Use your manufacturing process to protect and validate these device-specific credentials. The firmware never prints the codes.
 
-## RCP UART Driver Component (`rcp_uart`)
+| Device | NVS key | Binary format |
+| --- | --- | --- |
+| Node | `install_code` | 16 unique install-code bytes plus the standard 2-byte CRC |
+| Gateway | `joiners` | Concatenated 26-byte records. Each is an 8-byte EUI-64 in little-endian order followed by the matching 18-byte install code. Up to `CONFIG_ZB_MAX_CHILDREN` records. |
 
-The gateway communicates with the ESP32-H2 RCP using a custom UART framing layer configured via [rcp_uart.h](file:///c:/Users/MAHDI/Desktop/Agent_AI/esp-thread-br/esp-zigbee-matter-ecosystem/gateway/main_soc/components/rcp_uart/include/rcp_uart.h) and [rcp_uart.c](file:///c:/Users/MAHDI/Desktop/Agent_AI/esp-thread-br/esp-zigbee-matter-ecosystem/gateway/main_soc/components/rcp_uart/rcp_uart.c).
+Missing records or SDK rejection prevent strict commissioning. The default lab profile uses a bounded join window without requiring install codes. Generate individual production data and configure secure storage before field use. See [Espressif Zigbee security](https://docs.espressif.com/projects/esp-zigbee-sdk/en/latest/esp32h2/api-reference/esp_zigbee_core/security.html).
 
-### Features
-- **State Tracking**: Monitors UART link state (Uninitialized, Ready, Error).
-- **Heartbeat & Keepalive**: Periodically pings the RCP to verify hardware health.
-- **Hardware Reset Line**: Automatically toggles the GPIO reset pin of the ESP32-H2 if communications fail, attempting automatic recovery.
+## Reports, commands and persistence
 
----
+The Zigbee callback validates incoming types and copies report values into a bounded queue. The gateway task owns the membership table. Device identity is EUI-64. Rejoining with a new address updates the same member. The coordinator resolves the current address before sending commands. The registry persists membership and reporting interval changes under `gateway/members_v1`. Freshness timestamps are local to each boot.
 
-## Network Finite State Machine (`network_fsm`)
+The [Matter adapter](../gateway/main_soc/main/matter_bridge.cpp) creates a dynamic child for every supported combination of EUI-64, source endpoint and cluster. New endpoints appear on the first valid report. Applications using other Zigbee equipment must configure it to send compatible reports to endpoint 100. The firmware does not automatically interview or bind arbitrary third-party devices.
 
-The network FSM handles initialization, network formation, node joining, and recovery. It is defined in [network_fsm.h](file:///c:/Users/MAHDI/Desktop/Agent_AI/esp-thread-br/esp-zigbee-matter-ecosystem/gateway/main_soc/components/network_fsm/include/network_fsm.h) and implemented in [network_fsm.c](file:///c:/Users/MAHDI/Desktop/Agent_AI/esp-thread-br/esp-zigbee-matter-ecosystem/gateway/main_soc/components/network_fsm/network_fsm.c).
+| Zigbee server | Matter representation | Units |
+| --- | --- | --- |
+| Temperature measurement | Temperature sensor | Signed hundredths of °C |
+| Relative humidity | Humidity sensor | Hundredths of percent |
+| On/Off | On/off light for an indicator | Boolean |
 
-### Core States
-1. **`NET_STATE_INIT`**: Initial state of the state machine.
-2. **`NET_STATE_HW_INIT`**: Initializes ESP32-S3 peripherals (GPIO, UART, NVS).
-3. **`NET_STATE_RCP_INIT`**: Handshakes with the ESP32-H2 co-processor.
-4. **`NET_STATE_RCP_READY`**: RCP link is confirmed active.
-5. **`NET_STATE_ZB_INIT`**: Configures ZBOSS Zigbee stack parameters.
-6. **`NET_STATE_NET_FORMATION`**: Forms the Zigbee PAN Coordinator network on the designated channel.
-7. **`NET_STATE_NET_READY`**: Network is formed and accepting node joins.
-8. **`NET_STATE_NODE_JOINING`**: Processing a join handshake from an end device.
-9. **`NET_STATE_NET_RECOVER`**: Triggered when RCP connection is lost; resets the co-processor and attempts recovery.
+The default build allows 16 Matter endpoints including the root and aggregator. The resulting 14 bridged channels are a separate limit from the Zigbee child count. Two temperatures and one humidity consume three channels. The map is stored in `zb_matter/mapping_v1` alongside ESP-Matter's own persistent records. Changing capacity or partition layout requires a migration plan.
 
-### Active Signals Handled
-- **`ESP_ZB_ZDO_SIGNAL_DEVICE_ANNCE`**: Detects new node announcement.
-- **`ESP_ZB_ZDO_SIGNAL_LEAVE_INDICATION`**: Detects when a node leaves the network, capturing the leaving node's EUI64 and short address to update the node registry.
+The adapter marks a restored channel unreachable until its first report. Two missed reporting periods plus 90 seconds make a channel stale. A Matter on/off request queues a Zigbee command. A matching GPIO report confirms state. When no matching report arrives in five seconds the adapter restores the previous confirmed value and marks the channel unreachable. The Matter write can be visible provisionally during this interval. GPIO feedback cannot confirm that a connected load operated.
 
----
+## Integration boundaries
 
-## Node Registry
+Subscribe to `ECOSYSTEM_EVENTS` with ID `DATA_REPORT` on the ESP-IDF default event loop. The [project interface](../gateway/main_soc/components/network_fsm/include/project.h) passes a copy of each validated report. The bounded RAM cache retains four channels per configured child on average and evicts the oldest entry when full. Call `project_latest` with EUI-64, endpoint, cluster and attribute to retrieve a fresh sample. It returns an error for stale or absent readings.
 
-The gateway tracks connected devices in a local in-memory registry, which is persisted to NVS (Non-Volatile Storage) on change:
-- **`node_info_t`**: Stores device EUI64, short 16-bit address, device endpoints, clusters, link quality indicators (LQI), received signal strength (RSSI), and sleep capability.
-- **Auto-Commissioning**: When a node joins, it announces its capabilities which are dynamically mapped to active profiles.
+An optional local temperature indicator is disabled by default. Provision namespace `rule_v1` with `source` and `output` (u64 EUI-64s), `endpoint` (u8 source endpoint), `low` and `high` (i16 hundredths of °C). At or above high, a source temperature report requests on at output EP20. At or below low, it requests off. Between thresholds it does nothing. Missing or stale output feedback suppresses commands. Use only for an indicator on an isolated test setup.
+ Keep blocking work outside the Zigbee callback and the Matter lock. The SDK owns Matter commissioning, the network task owns Zigbee and only the application task modifies the registry. Add project-specific translation for proprietary data only where the target model matches its meaning.
+
+The example targets a single coordinator and one aggregator. It does not implement MQTT, cloud connectivity, remote OTA delivery, a web server or safety-rated control. See the [Espressif bridge example](https://github.com/espressif/esp-matter/blob/main/examples/bridge_apps/zigbee_bridge/README.md) for the reference architecture.

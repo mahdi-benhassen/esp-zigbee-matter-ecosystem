@@ -1,77 +1,33 @@
-# Hardware Configuration Guide
+# Board configuration
 
-This document details the hardware pin assignments for both the Dual-SoC Gateway and the Universal End Node within the ESP-Zigbee-Matter Ecosystem. It also provides instructions on how to select and enable specific sensors on the End Node.
+## S3 host and H2 radio
 
----
+Use an ESP32-S3 with 8 MiB flash and an ESP32-H2 with 4 MiB. The example uses separate development boards with a common ground. Check the actual schematic for console connections and reserved pins.
 
-## 1. Gateway Pin Assignment
+| ESP32-S3 host | ESP32-H2 radio |
+| --- | --- |
+| GPIO17 UART1 TX | GPIO23 UART0 RX |
+| GPIO18 UART1 RX | GPIO24 UART0 TX |
+| GPIO9 reset output | EN, optional. Set RCP_RESET_GPIO to -1 if omitted |
+| GND | GND |
 
-The Gateway operates in a Dual-SoC architecture: an ESP32-S3 acts as the Wi-Fi host, and an ESP32-H2 acts as the Zigbee/Thread Radio Co-Processor (RCP) connected via UART (Spinel protocol).
+Both sides use 115200 baud, 8N1. The radio firmware reserves the UART for Spinel, with the console disabled. Avoid connecting a USB-to-UART bridge that drives the same pins. Select the appropriate USB/JTAG or programming interface on your board. GPIO0 on the S3 is the default local pairing button. This is a strapping pin, so release it during boot.
 
-### Gateway Host (ESP32-S3 CoreS3)
-If using the M5Stack CoreS3 Grove PORT C interface, the pins are configured as follows:
-- **UART TX (S3 -> H2):** `GPIO17`
-- **UART RX (S3 <- H2):** `GPIO18`
-- **Hardware Reset for RCP:** `GPIO9` (Connected to the EN pin of the ESP32-H2 to allow the host to hard-reset the RCP if the connection hangs).
+## H2 application nodes
 
-### Gateway RCP (ESP32-H2 Unit)
-The OpenThread RCP firmware running on the ESP32-H2 uses the following pins for UART communication with the host:
-- **UART RX (H2 <- S3):** `GPIO23`
-- **UART TX (H2 -> S3):** `GPIO24`
+Pins below are defaults for the independent end node. Choose compatible combinations in the [node menu](../end_node/main/Kconfig.projbuild). Pin numbers differ across boards. Check the board's flash, strapping, USB and console pins before connecting equipment.
 
----
+| Function | Default | Notes |
+| --- | --- | --- |
+| I²C | GPIO6 SDA and GPIO7 SCL | Shared bus. Check for identical sensor addresses. |
+| DS18B20 or DHT22 | GPIO5 | Assign separate pins to use both. |
+| Power enable | Disabled, -1 | Set an active-high load switch control if installed. GPIO4 is one possible assignment. |
+| Ammonia | UART1 TX24 RX23 | Conflicts with the GNSS UART. |
+| Soil probe | ADC1 channel 1 | GPIO2 on H2. Use the calibrated input range. |
+| Distance | Trigger GPIO0, echo GPIO1 | Check logic levels on both sides. |
+| HX711 | Clock GPIO10, data GPIO11 | Configure signed tare and gain before enabling measurements. |
+| Output | GPIO5 | Active high. Starts off and reads the GPIO pad after commands. |
+| Pulse input | GPIO3 or GPIO5 in capture profile | Rising edge, internal pull-down. |
+| GNSS | GPIO3 RX | UART1, 9600 baud 8N1. RMC messages with checksums. |
 
-## 2. End Node Pin Assignment
-
-The Universal End Node is built on the ESP32-H2 (e.g., ESP32-H2-DevKitM-1). The pin assignments have been carefully mapped to avoid conflicts with internal flash lines and boot strapping pins.
-
-| Peripheral Interface         | Pins / Ports                          | Description                               |
-| :---                         | :---                                  | :---                                      |
-| **Sensor Power Gate**        | `GPIO4`                               | Drives the PMOS/VCC rail to power sensors |
-| **I2C Bus (SDA / SCL)**      | `GPIO6` / `GPIO7`                     | Shared bus for all I2C sensors (BME280, BH1750, VEML7700, SCD41, SHT4x, SHT30, AHT20) |
-| **One-Wire Bus**             | `GPIO5`                               | For DS18B20 Temperature Sensor            |
-| **Soil Moisture ADC**        | `ADC1_CH1` (`GPIO2`)                  | Analog input for soil moisture reading    |
-| **JSN-SR04T (Ultrasonic)**   | Trig: `GPIO0`, Echo: `GPIO1`          | Distance/Level measurement                |
-| **Winsen ZE03-NH3 (UART)**   | TX: `GPIO24`, RX: `GPIO23` (Port 1)   | Gas concentration measurement             |
-| **HX711 (Load Cell)**        | SCK: `GPIO10`, DOUT: `GPIO11`         | Weight measurement                        |
-
-> **Note:** Do NOT connect external sensors to GPIO8, GPIO9, GPIO15, GPIO16, GPIO17, GPIO18, GPIO19, GPIO20, or GPIO21. These are dedicated to boot strapping and internal SiP SPI Flash. Using them will cause the ESP32-H2 to crash or fail to boot.
-
----
-
-## 3. How to Select and Enable Sensors in the Node
-
-The Universal End Node uses a highly modular architecture. Sensors can be enabled or disabled via configuration flags in the source code.
-
-### Step 1: Enable Hardware Modules in `sensor_hub.h`
-Open `end_node/main/sensor_hub.h` and locate the **SENSOR ENABLE CONFIGURATION** block. Set the macro for the sensor(s) you wish to include to `1` (enabled) or `0` (disabled):
-
-```c
-#define CONFIG_ENABLE_BME280        1
-#define CONFIG_ENABLE_BH1750        1
-#define CONFIG_ENABLE_SCD41         1
-#define CONFIG_ENABLE_SOIL_MOISTURE 1
-#define CONFIG_ENABLE_DS18B20       1
-#define CONFIG_ENABLE_ZE03_NH3      1
-#define CONFIG_ENABLE_JSN_SR04T     1
-#define CONFIG_ENABLE_HX711         1
-```
-
-### Step 2: Configure via Menuconfig (Optional)
-Additional basic sensors (like the SHT30, AHT20, or DHT22) and the data reporting intervals can be configured via the ESP-IDF `menuconfig` tool.
-
-1. In your terminal, navigate to the `end_node` directory.
-2. Run `idf.py menuconfig`.
-3. Go to **Universal End Node Configuration** -> **Sensor Selection**.
-4. Use the spacebar to check/uncheck the relevant sensors.
-5. Save your changes and exit.
-
-### Step 3: Rebuild and Flash
-Once the desired sensors are enabled in both the header file and `menuconfig` (if applicable), clean and rebuild your project:
-
-```bash
-idf.py fullclean
-idf.py build flash monitor
-```
-
-The node will automatically expose the corresponding Zigbee ZCL clusters (e.g., Temperature, Humidity, Illuminance, Carbon Dioxide, Analog Input) based on the sensors you enabled.
+The node checks duplicate and reserved pin assignments before starting drivers. This check cannot detect externally connected hardware. The default output profile is intended for an indicator. A GPIO is a logic signal. Equipment control needs an appropriate interface, independent interlocks and local failure handling for the installation.

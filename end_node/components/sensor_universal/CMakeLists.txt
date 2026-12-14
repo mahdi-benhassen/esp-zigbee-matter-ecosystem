@@ -2,7 +2,7 @@
 
 idf_component_register(
     SRCS "sensor_registry.c"
-    INCLUDE_DIRS "include"
+    INCLUDE_DIRS "include" "../../../shared"
     PRIV_INCLUDE_DIRS "."
     REQUIRES
         esp_timer

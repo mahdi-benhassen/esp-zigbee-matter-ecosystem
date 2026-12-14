@@ -1,116 +1,80 @@
-name: Build and Release
-
+name: Firmware and host tests
 on:
   push:
-    branches:
-      - main
-      - master
-    tags:
-      - 'v*'
+    branches: [main, master]
+    tags: ['v*']
   pull_request:
-    branches:
-      - main
-      - master
+    branches: [main, master]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
-    name: Build Firmware
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cmake -S tests -B build
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+
+  firmware:
     runs-on: ubuntu-latest
     container: espressif/idf:v5.5.4
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: gateway, path: gateway/main_soc, target: esp32s3}
+          - {name: radio, path: gateway/rcp_soc, target: esp32h2}
+          - {name: simulation, path: end_node, target: esp32h2}
+          - {name: environment, path: end_node, target: esp32h2}
+          - {name: agriculture, path: end_node, target: esp32h2}
+          - {name: output, path: end_node, target: esp32h2}
+          - {name: capture, path: end_node, target: esp32h2}
+          - {name: gnss, path: end_node, target: esp32h2}
+          - {name: monitor, path: end_node, target: esp32h2}
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - name: Build and collect flash layout
+        shell: bash
+        working-directory: ${{ matrix.path }}
+        env:
+          PROFILE: ${{ matrix.name }}
+          IDF_TARGET: ${{ matrix.target }}
+        run: |
+          . "$IDF_PATH/export.sh"
+          defaults=sdkconfig.defaults
+          if [[ -d profiles && "$PROFILE" != simulation ]]; then
+            test -f "profiles/$PROFILE.defaults"
+            defaults="$defaults;profiles/$PROFILE.defaults"
+          fi
+          idf.py -D "SDKCONFIG_DEFAULTS=$defaults" build
+          if [[ -d profiles && "$PROFILE" != simulation ]]; then
+            while read -r setting; do
+              grep -Fxq "$setting" sdkconfig || { echo "Ignored $setting"; exit 1; }
+            done < "profiles/$PROFILE.defaults"
+            ! grep -q '^CONFIG_SENSOR_STUB=y' sdkconfig
+          fi
+          python "$GITHUB_WORKSPACE/tools/package_firmware.py" build "firmware/$PROFILE.zip"
+      - uses: actions/upload-artifact@v4
         with:
-          submodules: recursive
-
-      - name: Build End Node Firmware
-        run: |
-          . $IDF_PATH/export.sh
-          cd end_node
-          idf.py set-target esp32h2
-          idf.py build
-          # Rename/organize build outputs
-          mkdir -p ../artifacts/end_node
-          cp build/end_node.bin ../artifacts/end_node/end_node.bin
-          cp build/bootloader/bootloader.bin ../artifacts/end_node/bootloader.bin
-          cp build/partition_table/partition-table.bin ../artifacts/end_node/partition-table.bin
-
-      - name: Build Gateway Firmware
-        run: |
-          . $IDF_PATH/export.sh
-          cd gateway/main_soc
-          idf.py set-target esp32s3
-          # Apply patches for GCC 14.2 / C++23 compatibility in managed_components
-          bash ../../patches/apply_patches.sh
-          idf.py build
-          # Rename/organize build outputs
-          mkdir -p ../../artifacts/gateway
-          cp build/esp_zigbee_gateway.bin ../../artifacts/gateway/gateway.bin
-          cp build/bootloader/bootloader.bin ../../artifacts/gateway/bootloader.bin
-          cp build/partition_table/partition-table.bin ../../artifacts/gateway/partition-table.bin
-
-      - name: Build RCP Firmware (ESP32-H2)
-        run: |
-          . $IDF_PATH/export.sh
-          cd gateway/rcp_soc
-          idf.py set-target esp32h2
-          idf.py build
-          # Rename/organize build outputs
-          mkdir -p ../../artifacts/rcp
-          cp build/esp_zigbee_rcp.bin ../../artifacts/rcp/rcp.bin
-          cp build/bootloader/bootloader.bin ../../artifacts/rcp/bootloader.bin
-          cp build/partition_table/partition-table.bin ../../artifacts/rcp/partition-table.bin
-
-      - name: Upload Build Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: firmware-binaries
-          path: artifacts/
+          name: ${{ matrix.name }}
+          path: ${{ matrix.path }}/firmware
           if-no-files-found: error
 
   release:
-    name: Create GitHub Release
-    needs: build
+    needs: [tests, firmware]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Download Build Artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          name: firmware-binaries
-          path: artifacts/
-
-      - name: Package Firmware Binaries
-        run: |
-          cd artifacts
-          zip -r ../end_node_firmware.zip end_node/
-          zip -r ../gateway_firmware.zip gateway/
-          zip -r ../rcp_firmware.zip rcp/
-          cd ..
-
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
         with:
-          files: |
-            end_node_firmware.zip
-            gateway_firmware.zip
-            rcp_firmware.zip
-            artifacts/end_node/end_node.bin
-            artifacts/end_node/bootloader.bin
-            artifacts/end_node/partition-table.bin
-            artifacts/gateway/gateway.bin
-            artifacts/gateway/bootloader.bin
-            artifacts/gateway/partition-table.bin
-            artifacts/rcp/rcp.bin
-            artifacts/rcp/bootloader.bin
-            artifacts/rcp/partition-table.bin
-          draft: false
-          prerelease: false
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          files: 'artifacts/*.zip'
